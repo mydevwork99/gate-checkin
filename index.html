@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>Gate check-in</title>
+<!-- QR scanning library (html5-qrcode). Works in Chrome on Android and Safari on iPhone. -->
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.9/html5-qrcode.min.js"></script>
+<style>
+  :root { --bg:#111827; --card:#1f2937; --text:#f9fafb; --muted:#9ca3af; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; --accent:#2563eb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:12px 16px; }
+  header h1 { font-size:18px; margin:0; }
+  #count { font-size:22px; font-weight:700; }
+  #mode { font-size:12px; color:var(--muted); }
+  main { padding:0 16px 24px; max-width:520px; margin:0 auto; }
+  #reader { width:100%; border-radius:12px; overflow:hidden; background:#000; min-height:240px; }
+  button { font:inherit; font-size:17px; padding:12px 16px; border:0; border-radius:10px; background:var(--accent); color:#fff; width:100%; margin-top:12px; }
+  button.secondary { background:var(--card); }
+  input { font:inherit; font-size:16px; width:100%; padding:10px; border-radius:8px; border:1px solid #374151; background:#0b1220; color:var(--text); }
+  label { display:block; margin-top:12px; font-size:14px; color:var(--muted); }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .card { background:var(--card); border-radius:12px; padding:12px 16px; margin-top:16px; }
+  #recent { list-style:none; padding:0; margin:8px 0 0; font-size:14px; }
+  #recent li { padding:6px 0; border-bottom:1px solid #374151; display:flex; justify-content:space-between; gap:8px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; }
+  #overlay { position:fixed; inset:0; display:none; flex-direction:column; justify-content:center; align-items:center; text-align:center; padding:24px; z-index:10; }
+  #overlay.show { display:flex; }
+  #overlay .big { font-size:44px; font-weight:800; }
+  #overlay .msg { font-size:22px; margin-top:12px; }
+  #overlay .small { font-size:16px; margin-top:16px; opacity:.85; }
+  details summary { cursor:pointer; color:var(--muted); }
+  .check { display:flex; align-items:center; gap:8px; margin-top:12px; color:var(--text); }
+  .check input { width:auto; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Gate check-in</h1><div id="mode"></div></div>
+  <div id="count">– / –</div>
+</header>
+
+<main>
+  <div id="reader"></div>
+  <button id="startBtn">Start camera</button>
+
+  <div class="card">
+    <label for="manual" style="margin-top:0">Type a pass code if the QR will not scan</label>
+    <div class="row" style="margin-top:6px">
+      <input id="manual" placeholder="EVT-XXXX-XXXX" autocapitalize="characters" autocomplete="off">
+      <button id="manualBtn" style="margin-top:0;flex:0 0 96px">Check</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Recent scans</strong>
+    <ul id="recent"></ul>
+  </div>
+
+  <details class="card" id="settingsBox">
+    <summary>Settings</summary>
+    <label class="check"><input type="checkbox" id="demo"> Demo mode (no server: test the camera and screens only)</label>
+    <label for="url">n8n check-in webhook URL (Production URL)</label>
+    <input id="url" placeholder="https://yourname.app.n8n.cloud/webhook/checkin" autocomplete="off">
+    <label for="key">Gate key (must match the key in the n8n workflow)</label>
+    <input id="key" autocomplete="off">
+    <label for="gate">Gate name</label>
+    <input id="gate" placeholder="Main gate">
+    <label for="cap">Demo mode limit (people)</label>
+    <input id="cap" type="number" min="1" value="200">
+    <button id="saveBtn">Save settings</button>
+    <button id="resetDemoBtn" class="secondary">Clear demo check-ins</button>
+  </details>
+</main>
+
+<div id="overlay"><div class="big" id="ovBig"></div><div class="msg" id="ovMsg"></div><div class="small" id="ovSmall"></div></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const store = {
+    get: k => localStorage.getItem('gate.' + k),
+    set: (k, v) => localStorage.setItem('gate.' + k, v)
+  };
+
+  // ---------- Settings ----------
+  function loadSettings() {
+    $('url').value = store.get('url') || '';
+    $('key').value = store.get('key') || '';
+    $('gate').value = store.get('gate') || 'Main gate';
+    $('cap').value = store.get('cap') || '200';
+    const demo = store.get('demo');
+    $('demo').checked = demo ? demo === 'true' : true; // demo mode is on until you save settings without it
+    showMode();
+  }
+  function saveSettings() {
+    store.set('url', $('url').value.trim());
+    store.set('key', $('key').value.trim());
+    store.set('gate', $('gate').value.trim() || 'Main gate');
+    store.set('cap', $('cap').value || '200');
+    store.set('demo', $('demo').checked ? 'true' : 'false');
+    showMode();
+    $('settingsBox').open = false;
+  }
+  const isDemo = () => $('demo').checked;
+  function showMode() {
+    $('mode').textContent = isDemo() ? 'Demo mode (nothing is saved to the server)' : 'Live: ' + ($('gate').value || 'Main gate');
+    if (isDemo()) updateCount(demoUsed().length, Number($('cap').value || 200));
+  }
+
+  // ---------- Demo mode: a pretend server kept on this phone ----------
+  const demoUsed = () => JSON.parse(store.get('demoUsed') || '[]');
+  function demoCheck(code) {
+    const used = demoUsed(), cap = Number($('cap').value || 200);
+    if (!/^EVT-/i.test(code)) return { ok:false, status:'not_found', message:'Not one of our passes' };
+    if (used.includes(code)) return { ok:false, status:'used', message:'This pass was already used' };
+    if (used.length >= cap) return { ok:false, status:'full', message:'The event is full for today' };
+    used.push(code); store.set('demoUsed', JSON.stringify(used));
+    return { ok:true, status:'ok', message:'Welcome', checked_in:used.length, capacity:cap };
+  }
+
+  // ---------- Talking to n8n ----------
+  async function serverCheck(code) {
+    const url = $('url').value.trim();
+    if (!url) return { ok:false, status:'error', message:'Add the webhook URL in Settings, or turn on demo mode' };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        method:'POST',
+        // Sent as a simple form post (not JSON) so the browser makes one request with no
+        // CORS "preflight". n8n reads it into body.pass_id, body.key, body.gate, body.scanned_at.
+        body: new URLSearchParams({ pass_id:code, key:$('key').value.trim(), gate:$('gate').value.trim(), scanned_at:new Date().toISOString() }),
+        signal: ctrl.signal
+      });
+      if (!res.ok) return { ok:false, status:'error', message:'Server error ' + res.status };
+      return await res.json();
+    } catch (e) {
+      return { ok:false, status:'offline', message: e.name === 'AbortError' ? 'No answer from the server' : 'No connection' };
+    } finally { clearTimeout(timer); }
+  }
+
+  // ---------- Feedback: colour, sound, vibration ----------
+  let audio;
+  function beep(good) {
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const tones = good ? [880] : [220, 220];
+      tones.forEach((f, i) => {
+        const o = audio.createOscillator(), g = audio.createGain();
+        o.frequency.value = f; o.type = 'square'; g.gain.value = 0.15;
+        o.connect(g); g.connect(audio.destination);
+        const t = audio.currentTime + i * 0.25;
+        o.start(t); o.stop(t + (good ? 0.15 : 0.2));
+      });
+    } catch (e) {}
+    if (navigator.vibrate) navigator.vibrate(good ? 80 : [200, 100, 200]);
+  }
+  const LOOK = {
+    ok:        { colour:'var(--ok)',   big:'✓ ENTER' },
+    used:      { colour:'var(--bad)',  big:'✗ ALREADY USED' },
+    not_found: { colour:'var(--bad)',  big:'✗ NOT VALID' },
+    wrong_day: { colour:'var(--bad)',  big:'✗ WRONG DAY' },
+    full:      { colour:'var(--bad)',  big:'✗ FULL' },
+    offline:   { colour:'var(--warn)', big:'! TRY AGAIN' },
+    error:     { colour:'var(--warn)', big:'! PROBLEM' }
+  };
+  function updateCount(n, cap) {
+    if (n != null && cap != null) $('count').textContent = n + ' / ' + cap;
+  }
+  function show(result, code) {
+    const look = LOOK[result.status] || (result.ok ? LOOK.ok : LOOK.error);
+    const ov = $('overlay');
+    ov.style.background = look.colour;
+    $('ovBig').textContent = look.big;
+    $('ovMsg').textContent = [result.message, result.name].filter(Boolean).join(', ');
+    $('ovSmall').textContent = (result.person ? result.person + ' · ' : '') + code;
+    ov.classList.add('show');
+    beep(!!result.ok);
+    updateCount(result.checked_in, result.capacity);
+    addRecent(code, result, look);
+    clearTimeout(show.t);
+    show.t = setTimeout(() => ov.classList.remove('show'), result.ok ? 1800 : 3000);
+  }
+  function addRecent(code, result, look) {
+    const li = document.createElement('li');
+    const time = new Date().toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+    li.innerHTML = '<span><span class="dot"></span><span class="c"></span></span><span class="t"></span>';
+    li.querySelector('.dot').style.background = look.colour;
+    li.querySelector('.c').textContent = code + ' – ' + (result.message || result.status);
+    li.querySelector('.t').textContent = time;
+    $('recent').prepend(li);
+    while ($('recent').children.length > 10) $('recent').lastChild.remove();
+  }
+
+  // ---------- One check at a time, ignore repeat reads of the same code ----------
+  // The camera reads a code about 10 times a second. A code counts as a new scan only
+  // after it has been out of view for 3 seconds, so a visitor who keeps holding their
+  // phone up is not shown "already used" straight after being let in.
+  let busy = false, lastCode = '', lastSeen = 0;
+  async function check(raw, fromCamera) {
+    const code = String(raw || '').trim().toUpperCase();
+    if (!code) return;
+    const now = Date.now();
+    if (fromCamera && code === lastCode && now - lastSeen < 3000) { lastSeen = now; return; }
+    if (busy) return;
+    busy = true; lastCode = code; lastSeen = now;
+    const result = isDemo() ? demoCheck(code) : await serverCheck(code);
+    show(result, code);
+    busy = false;
+  }
+
+  // ---------- Camera ----------
+  let scanner, running = false;
+  async function toggleCamera() {
+    if (!window.Html5Qrcode) { alertBox('The scanner library did not load. Check the internet connection.'); return; }
+    scanner = scanner || new Html5Qrcode('reader', { formatsToSupport:[ Html5QrcodeSupportedFormats.QR_CODE ] });
+    if (running) { await scanner.stop(); running = false; $('startBtn').textContent = 'Start camera'; return; }
+    try {
+      await scanner.start({ facingMode:'environment' }, { fps:10, qrbox:{ width:240, height:240 } }, text => check(text, true), () => {});
+      running = true; $('startBtn').textContent = 'Stop camera';
+      if ('wakeLock' in navigator) { try { await navigator.wakeLock.request('screen'); } catch (e) {} }
+    } catch (e) {
+      alertBox('Could not open the camera. Allow camera access for this site and make sure the page address starts with https://');
+    }
+  }
+  function alertBox(msg) { show({ ok:false, status:'error', message:msg }, ''); }
+
+  // ---------- Wire up ----------
+  $('startBtn').onclick = toggleCamera;
+  $('manualBtn').onclick = () => { check($('manual').value); $('manual').value = ''; };
+  $('manual').addEventListener('keydown', e => { if (e.key === 'Enter') $('manualBtn').click(); });
+  $('saveBtn').onclick = saveSettings;
+  $('demo').onchange = showMode;
+  $('resetDemoBtn').onclick = () => { store.set('demoUsed', '[]'); showMode(); };
+  $('overlay').onclick = () => $('overlay').classList.remove('show');
+  loadSettings();
+})();
+</script>
+</body>
+</html>
